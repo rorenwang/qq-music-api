@@ -14,6 +14,8 @@ export const UPSTREAM_OPERATIONS = [
   'login.qq.credential-exchange',
   /** 手机 QQ 扫码：换凭证失败后，直接拿扫码票据去读登录用户。 */
   'login.qq.fallback-validation',
+  /** 手机 QQ 扫码走网页登录（Serverless）：用 QQ 互联给的 code 换凭证（`QQConnectLogin.LoginServer.QQLogin`）。 */
+  'login.qq.ptlogin-exchange',
   /** 微信扫码：用授权码换正式凭证。 */
   'login.wechat.credential-exchange',
   /** 微信扫码：用刚换到的凭证读登录用户。 */
@@ -48,6 +50,18 @@ export const UPSTREAM_OPERATIONS = [
   'recommend.guess-you-like',
   /** 每日 30 首（带凭证按系统目录 202 读 `uniform_get_Dissinfo`），要登录。 */
   'recommend.daily-songs',
+  'recommend.daily-history',
+  'recommend.blacklist-read',
+  'recommend.blacklist-add',
+  'recommend.blacklist-remove',
+  'recommend.official-radio',
+  'recommend.guess-you-like-modes',
+  /** 本人听歌排行（`ListenReportSvr.GetRank`），要登录；非零码都还是未知。 */
+  'user.listening-rank',
+  'recommend.preferences',
+  'recommend.preferences-write',
+  /** 音乐云盘（`GetMatchAudio`），要登录；非零码除了凭证失效都还是未知。 */
+  'cloud.list',
   /** 歌单广场的推荐（`GetRecommendFeed`），有会话就带凭证。 */
   'recommend.playlists',
   /** 歌单分类（`get_hot_category`），匿名。 */
@@ -56,16 +70,94 @@ export const UPSTREAM_OPERATIONS = [
   'recommend.category-playlists',
   /** 新歌速递（`get_new_song_info`），匿名。 */
   'recommend.new-songs',
+  /** 相似歌曲（`TrackRelationServer.GetSimilarSongs`），要登录。 */
+  'song.similar',
+  /** 包含这首歌的歌单（`TrackRelationServer.GetRelatedPlaylist`），要登录。 */
+  'song.related-playlists',
+  /** 歌曲流派（`TrackRelationServer.GetSongGenre`），要登录。 */
+  'song.genre',
+  /** 播完自动接歌（`AutoPlayServer.GetAutoPlayList`），要登录。 */
+  'recommend.autoplay',
+  /** 收藏的 MV（`MVFavRead.getMyFavMV`），要登录。 */
+  'user.favorite-mvs',
+  /** 云端最近播放（`PlayRecentlyRead.GetPlayRecentlyInfo`），要登录，只读。 */
+  'user.recent-plays',
+  /** 收藏歌单有更新：读收藏歌单（`PlaylistFavRead.CgiGetPlaylistFavInfo`）再问 `FavDissRecentUpdate.CgiGetRecentSong`，要登录。 */
+  'user.playlist-updates',
+  /** 刷歌模式（`TrackRelationServer.GetRadarSong`），有会话就带凭证。 */
+  'recommend.radar',
+  /** 新碟地区清单（`get_new_album_area`），匿名。 */
+  'recommend.new-album-areas',
+  /** 新碟上架（`get_new_album_info`），匿名。 */
+  'recommend.new-albums',
+  /** 排行榜清单（`ToplistInfoServer.GetAll`），匿名。 */
+  'recommend.toplists',
+  /** 单榜歌曲（`ToplistInfoServer.GetDetail`），匿名。 */
+  'recommend.toplist',
   /** 关键字搜索（桌面版 `DoSearchForQQMusicDesktop`），歌曲要登录、其他类型匿名可读；非零码都还是未知。 */
   'search',
+  /** 热搜（`HotkeyService.GetHotkeyForQQMusicMobile`），匿名；非零码都还是未知。 */
+  'search.hot',
+  /** 搜索建议（`SmartBoxCgi.GetSmartBoxResult`），匿名；非零码都还是未知。 */
+  'search.suggest',
+  /** 搜索直接命中（旧 CGI `smartbox_new.fcg`），匿名；非零码都还是未知。 */
+  'search.match',
+  /** 完整歌单分类（旧 CGI `fcg_get_diss_tag_conf.fcg`），匿名；非零码都还是未知。 */
+  'recommend.categories-all',
+  /** 按排序读分类歌单（旧 CGI `fcg_get_diss_by_tag.fcg`），匿名；非零码都还是未知。 */
+  'recommend.category-playlists-sorted',
+  /** 一次读多首歌的详情（`pf_song_detail_svr.get_song_detail_yqq`），匿名；非零码都还是未知。 */
+  'song.batch',
+  /** 匿名的电台分类（`pf.radiosvr/GetRadiolist`）；非零码都还是未知。 */
+  'radio.categories',
+  /** 歌曲以外的资源也能读的评论（旧 CGI `fcg_global_comment_h5.fcg`），匿名；非零码都还是未知。 */
+  'comment.list',
+  /** 歌手清单（`SingerList.GetSingerListIndex`），匿名；非零码都还是未知。 */
+  'singer.list',
+  /** 歌手资料（`SingerInfoInter.GetSingerDetail`），匿名。 */
+  'singer.detail',
+  /** 歌手主页（`UnifiedHomepageSrv.GetHomepageHeader`），匿名；成功时单项码是 10000，由请求放行。 */
+  'singer.homepage',
+  /** 相似歌手（`SimilarSingerSvr.GetSimilarSingerList`），匿名。 */
+  'singer.similar',
+  /** 歌手的歌（`song_list_server.GetSingerSongList`），匿名。 */
+  'singer.songs',
+  /** 歌手的 MV（`MvInfoProServer.GetSingerMvList`），匿名。 */
+  'singer.mvs',
+  /** 歌曲热评（`CommentRead.GetHotCommentList`），匿名；非零码都还是未知。 */
+  'comment.hot',
+  /** 歌曲新评（`CommentRead.GetNewCommentList`），匿名。 */
+  'comment.new',
+  /** 歌曲评论数（`CommentCountSrv.GetCmCount`），匿名；成功时单项码是 10000，由请求放行。 */
+  'comment.count',
+  /** MV 筛选值（`MvInfoProServer.GetAllocTag`），匿名；读不到不影响清单。 */
+  'mv.tags',
+  /** MV 清单（`MvInfoProServer.GetAllocMvInfo`），匿名；非零码都还是未知。 */
+  'mv.list',
+  /** MV 详情（`VideoDataServer.get_video_info_batch`），匿名。 */
+  'mv.detail',
+  /** MV 播放链接（`MvUrlProxy.GetMvUrls`），匿名；单档的码另外看，不在这里登记。 */
+  'mv.url',
+  /** 歌曲相关 MV（`MvInfoProServer.GetSongRelatedMv`），匿名。 */
+  'song.mvs',
+  /** 歌曲标签（`TrackRelationServer.GetSongLabels`），匿名；非零码都还是未知。 */
+  'song.labels',
+  /** 歌词翻译补强（`GetPlayLyricInfo`，crypt 0），匿名；非零码都还是未知，失败只是不补。 */
+  'lyric.translation',
   /** 电台清单（`pf.radiosvr/GetRadiolist`），要登录。 */
   'recommend.radio-list',
   /** 99 以外的电台取歌（`pf.radiosvr/GetRadiosonglist`），要登录。 */
   'recommend.radio-tracks',
+  /** 客户端首页 feed 第 1 页（`RecommendFeed/get_recommend_feed`），要登录；非零 retcode 都还是未知。 */
+  'recommend.feed',
+  /** 首页 feed 歌曲卡按 songid 补全（`UniformRuleCtrl/CgiGetTrackInfo`）。 */
+  'recommend.feed-tracks',
   /** 网页版每日推荐候选接口（目前没有路由用它，只记录观测）。 */
   'recommend.web-daily-candidate',
   /** 匿名的歌单详情 CGI。 */
   'playlist.anonymous-detail',
+  /** 旧 CGI 回 subcode 4000 时匿名改读的公开歌单（musicu `uniform_get_Dissinfo`）。 */
+  'playlist.public-detail',
   /** 带凭证重读歌单详情。 */
   'playlist.authenticated-detail',
   /** 往歌单里加歌（还没有路由）。 */
@@ -76,6 +168,26 @@ export const UPSTREAM_OPERATIONS = [
   'library.favorite-albums',
   /** 带会话取播放链接（`UrlGetVkey`）。 */
   'playback.authenticated-url',
+  /** 相似歌曲接歌（`AutoPlayServer.GetRadioSimilarSongs`），要登录。 */
+  'recommend.autoplay-similar',
+  /** 按分类的热搜（`HotkeyService.GetHotkeyAllBusinessForQQMusicMobile`），要登录。 */
+  'search.hot-categories',
+  /** 音乐力等级（`SoundPowerSvr.QueryLevelDetailPage`），要登录。 */
+  'user.sound-power',
+  /** 好友听歌日榜（`FriendRankSvr.GetRank`），要登录。 */
+  'user.friend-rank',
+  /** 本人歌手榜（`UserProfileSettingSvr.GetProfileReportDetail`），要登录。 */
+  'user.singer-rank',
+  /** 本人勋章馆分页（`MedalHallHomepageSrv.GetHomepageTabDetail`），要登录。 */
+  'user.medals',
+  /** 本人听歌报告（`ListenReportSvr.GetBar`），要登录。 */
+  'user.listening-report',
+  /** 「我喜欢」分类：分页读我喜欢（`DissInfo.CgiGetDiss` dirid 201）再问 `SongFavCategory.GetCategoryInfo`，要登录。 */
+  'user.liked-categories',
+  /** 社交：关注的歌手、关注的人、粉丝（`concern.RelationList`）和好友（`homepage.Friendship.GetFriendList`），要登录。 */
+  'user.social',
+  /** 本人音乐名片（`HomepageShareSvr.GetMusicBusinessCard`），要登录。 */
+  'user.business-card',
 ] as const;
 
 export type UpstreamOperation = (typeof UPSTREAM_OPERATIONS)[number];
@@ -132,9 +244,13 @@ const entries = (
     codes.map((upstreamCode) => ({ operation, sourceLayer, upstreamCode, ...body })),
   );
 
-/** 两个通道换凭证用的是同一个上游方法，刷新凭证也是；登录码只在这几步有意思。 */
+/**
+ * 两个通道换凭证用的是同一个上游方法，刷新凭证也是；登录码只在这几步有意思。
+ * 网页登录的换凭证是另一支方法，码义沿用这一组公开资料，那一支没有实测过。
+ */
 const LOGIN_EXCHANGE: readonly UpstreamOperation[] = [
   'login.qq.credential-exchange',
+  'login.qq.ptlogin-exchange',
   'login.wechat.credential-exchange',
   'login.wechat.credential-refresh',
 ];
@@ -226,12 +342,82 @@ export const UPSTREAM_CODES: readonly UpstreamCodeEntry[] = [
     '本项目一直以来的处理：带凭证的 musicu 读取在单项这一层回这几个码，表示凭证不被认可，路由回 401',
   ),
   ...credentialRejected(
-    ['recommend.guess-you-like', 'recommend.playlists'],
+    [
+      'recommend.guess-you-like',
+      'recommend.playlists',
+      'recommend.radar',
+      'song.similar',
+      'song.related-playlists',
+    ],
     '推荐路由一上线就这样处理：会话解得开但上游不认凭证时回 401，让前端清掉坏会话；猜你喜欢不带凭证时实测回 1000',
+  ),
+  ...credentialRejected(
+    ['user.playlist-updates'],
+    '收藏歌单更新要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这两个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.recent-plays'],
+    '最近播放要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.favorite-mvs'],
+    '收藏 MV 要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['recommend.autoplay'],
+    '播完自动接歌要登录，沿用相似歌曲的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['recommend.autoplay-similar'],
+    '相似歌曲接歌要登录，沿用相似歌曲的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['search.hot-categories'],
+    '按分类的热搜要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.sound-power'],
+    '音乐力要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.friend-rank'],
+    '好友听歌日榜要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.singer-rank'],
+    '歌手榜要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.medals'],
+    '勋章馆要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.listening-report'],
+    '听歌报告要登录，沿用听歌排行的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.liked-categories'],
+    '我喜欢分类要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这两个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.social'],
+    '社交读取要登录，沿用带凭证读取的处理：会话解得开但上游不认凭证时回 401。这几个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['user.business-card'],
+    '音乐名片要登录，沿用本人资料接口的凭证错误分类。这几个错误码未在本接口单独实测',
+  ),
+  ...credentialRejected(
+    ['song.genre'],
+    '歌曲流派要登录，沿用相似歌曲的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
   ),
   ...credentialRejected(
     ['recommend.daily-songs'],
     '每日 30 首要登录，照电台路由处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
+  ),
+  ...credentialRejected(
+    ['cloud.list'],
+    '云盘要登录，沿用其他带凭证读取的处理：会话解得开但上游不认凭证时回 401。这个接口没有单独实测过这几个码',
   ),
   ...credentialRejected(
     ['recommend.radio-list', 'recommend.radio-tracks'],
@@ -263,6 +449,12 @@ export const UPSTREAM_CODES: readonly UpstreamCodeEntry[] = [
   ),
   ...entries(['playlist.anonymous-detail'], 'business', [10], {
     ...observedUnknown('本项目实测：算法歌单用匿名接口读不到，要带凭证重读'),
+    errorKey: 'playlist.anonymous-unreadable',
+  }),
+  ...entries(['playlist.anonymous-detail'], 'business-subcode', [4000], {
+    ...observedUnknown(
+      '本项目实测：中国大陆出口对部分公开歌单回 code 0、subcode 4000（check privacy error!），没有歌单内容；海外出口正常。改用匿名 musicu 读同一张歌单',
+    ),
     errorKey: 'playlist.anonymous-unreadable',
   }),
   ...entries(['playlist.authenticated-detail'], 'business', [10004], {

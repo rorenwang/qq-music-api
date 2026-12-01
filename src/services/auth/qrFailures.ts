@@ -4,7 +4,9 @@ import {
   exposedUpstreamErrorKeyOf,
   isExposedUpstreamErrorKey,
 } from '../../protocol/upstreamErrorKeys';
+import { dictionaryOf } from '../../util/values';
 import { QqDeviceBootstrapError, QqProtocolError } from './musicuProtocol';
+import { PtloginError } from './ptlogin';
 import {
   type QrFailureDetails,
   type QrFailureReason,
@@ -13,7 +15,6 @@ import {
   type QrPrimaryFailure,
   type QrState,
 } from './qrTypes';
-import { dictionaryOf } from './values';
 import { WechatQrError } from './wechatLogin';
 
 // src/services/auth/qrFailures.ts
@@ -35,6 +36,7 @@ export const confirmingState = (state: QrState): boolean =>
 export const upstreamCodeOf = (error: unknown): number | undefined => {
   if (error instanceof QqProtocolError) return error.upstreamCode;
   if (error instanceof WechatQrError) return error.upstreamCode;
+  if (error instanceof PtloginError) return error.upstreamCode;
   return undefined;
 };
 
@@ -44,6 +46,11 @@ const LOGIN_UPSTREAM_OPERATIONS: Record<
   Partial<Record<string, UpstreamOperation>>
 > = {
   qq: {
+    'credential-exchange': 'login.qq.credential-exchange',
+    'get-login-user': 'login.qq.fallback-validation',
+  },
+  // 同一支换凭证与回退读取，码表沿用手机 QQ 的登记。
+  qqmusic: {
     'credential-exchange': 'login.qq.credential-exchange',
     'get-login-user': 'login.qq.fallback-validation',
   },
@@ -63,6 +70,15 @@ export const loginUpstreamErrorKeyOf = (
   error: unknown,
   channel: QrLoginChannel | undefined,
 ): string | undefined => {
+  // 网页登录换凭证（只有手机 QQ 通道会走）：HTTP 正常、外层码是 0 时才看单项码。
+  if (error instanceof PtloginError) {
+    if (channel !== 'qq' || error.step !== 'qq-login' || error.upstreamCode === undefined)
+      return undefined;
+    const status = error.httpStatus;
+    if ((status !== undefined && (status < 200 || status > 299)) || error.globalCode !== 0)
+      return undefined;
+    return exposedUpstreamErrorKeyOf('login.qq.ptlogin-exchange', 'business', error.upstreamCode);
+  }
   if (!channel || !(error instanceof QqProtocolError) || error.upstreamCode === undefined)
     return undefined;
   if (error.httpStatus < 200 || error.httpStatus > 299 || error.globalCode !== 0) return undefined;
@@ -80,6 +96,7 @@ export const qrFailureReasonOf = (error: unknown): QrFailureReason => {
   if (
     error instanceof QqProtocolError ||
     error instanceof WechatQrError ||
+    error instanceof PtloginError ||
     error instanceof QqDeviceBootstrapError
   )
     return 'upstream-rejected';
@@ -208,7 +225,9 @@ export const qrFailureDetailsOf = (
       error instanceof QqDeviceBootstrapError ? error.outerCode : upstreamCodeOf(error),
     ),
     upstreamGlobalCode:
-      error instanceof QqProtocolError ? safeDiagnosticNumber(error.globalCode) : undefined,
+      error instanceof QqProtocolError || error instanceof PtloginError
+        ? safeDiagnosticNumber(error.globalCode)
+        : undefined,
     upstreamSubCode:
       error instanceof QqDeviceBootstrapError ? safeDiagnosticNumber(error.innerCode) : undefined,
   };

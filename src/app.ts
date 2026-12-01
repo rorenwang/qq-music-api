@@ -1,30 +1,30 @@
 import { exec } from 'node:child_process';
 import type { Server } from 'node:http';
 import path from 'node:path';
-import chalk from 'chalk';
 import Koa from 'koa';
 import bodyParser from 'koa-bodyparser';
 import serve from 'koa-static';
-
+import pkg from '../package.json';
+import { serverConfig, userInfo } from './config';
 import {
   API_EXPLORER_INDEX_PATH,
   API_EXPLORER_METADATA_PATH,
   API_EXPLORER_ROUTE_PATH,
   apiExplorerMetadata,
 } from './config/apiExplorer';
+import { operationRequestOf } from './controllers/operation';
 import cors from './middlewares/koa-cors';
-import router from './routes/router';
+import cookie from './node/cookie';
+import { autoOpenExplorer } from './node/openExplorer';
+import { createAxiosLegacyTransport } from './node/request';
+import router from './node/router';
+import { shouldCheckLatestVersion } from './node/updateCheck';
+import { sharedRoutes } from './routes/manifest';
+import { refusedAccountWrite } from './routes/operations/writeSafety';
 import { configureAuthSessionPersistence } from './services/auth/fileAuthSessionRepository';
 import { setLegacyHttpTransport } from './services/httpTransport';
-import cookie from './util/cookie';
 import { logger, loggerState } from './util/logger';
 import { sanitizeRequestUrl } from './util/observability';
-import { autoOpenExplorer } from './util/openExplorer';
-import { createAxiosLegacyTransport } from './util/request';
-import { shouldCheckLatestVersion } from './util/updateCheck';
-import './util/colors';
-import pkg from '../package.json';
-import { serverConfig, userInfo } from './config';
 
 // Node composition root. Choosing the legacy HTTP transport here is dependency wiring, and
 // dependency wiring is the only thing this file performs: the middleware chain, the router
@@ -43,22 +43,16 @@ const logExplorerRequestDebug = (stage: string, details: Record<string, unknown>
   logger.debug(`[explorer.server] ${stage}`, details);
 };
 
-logger.info(chalk.green('\n🥳🎉 We had supported config the user cookies. \n'));
+logger.info('\n🥳🎉 We had supported config the user cookies. \n');
 
 if (!(userInfo.loginUin || userInfo.uin)) {
   logger.info(
-    chalk.yellow(
-      `😔 The configuration ${chalk.red('loginUin')} or your ${chalk.red('cookie')} in file ${chalk.green('config/user-info')} has not configured. \n`,
-    ),
+    `😔 The configuration loginUin or your cookie in file config/user-info has not configured. \n`,
   );
 }
 
 if (!userInfo.cookie) {
-  logger.info(
-    chalk.yellow(
-      `😔 The configuration ${chalk.red('cookie')} in file ${chalk.green('config/user-info')} has not configured. \n`,
-    ),
-  );
+  logger.info(`😔 The configuration cookie in file config/user-info has not configured. \n`);
 }
 
 if (shouldCheckLatestVersion()) {
@@ -68,9 +62,7 @@ if (shouldCheckLatestVersion()) {
       const version = stdout.trim();
       if (pkg.version < version) {
         logger.info(
-          chalk.white(
-            `Current Version: ${version}, Local Version: ${pkg.version}, Please update it.`,
-          ),
+          `Current Version: ${version}, Local Version: ${pkg.version}, Please update it.`,
         );
       }
     }
@@ -83,7 +75,37 @@ if (shouldCheckLatestVersion()) {
 // can answer anything. Not set means the packaged in-memory default, exactly as before.
 configureAuthSessionPersistence();
 
-app.use(bodyParser());
+const privatePaths = new Set(
+  sharedRoutes
+    .filter((route) => route.strictRequest && route.needsSecret)
+    .map((route) => route.path.toLowerCase()),
+);
+const accountWritePaths = new Set(
+  sharedRoutes.filter((route) => route.accountWrite).map((route) => route.path.toLowerCase()),
+);
+const parseBody = bodyParser();
+app.use(async function bodyParser(ctx: Koa.Context, next: Koa.Next) {
+  const pathName = ctx.path.toLowerCase().replace(/\/$/, '');
+  const privateRoute = privatePaths.has(pathName);
+  if (privateRoute) ctx.set('Cache-Control', 'private, no-store');
+  if (accountWritePaths.has(pathName)) {
+    const refused = refusedAccountWrite(operationRequestOf(ctx));
+    if (refused) {
+      ctx.status = refused.status;
+      ctx.body = refused.body;
+      return;
+    }
+  }
+  try {
+    await parseBody(ctx, next);
+  } catch (error) {
+    if (privateRoute && error instanceof Error) {
+      const failure = error as Error & { headers?: Record<string, string> };
+      failure.headers = { ...failure.headers, 'Cache-Control': 'private, no-store' };
+    }
+    throw error;
+  }
+});
 app.use(cookie());
 app.use(async (ctx: Koa.Context, next: Koa.Next) => {
   if (isExplorerDebugRequest(ctx.path)) {
@@ -156,7 +178,7 @@ app.use(async (ctx: Koa.Context, next: Koa.Next) => {
     });
   }
 
-  logger.info(chalk.white(`${ctx.method} ${sanitizedUrl} - ${rt}`));
+  logger.info(`${ctx.method} ${sanitizedUrl} - ${rt}`);
 });
 
 // cors
@@ -183,7 +205,7 @@ app.use(router.routes()).use(router.allowedMethods());
 export const server: Server | null = isTestEnv
   ? null
   : app.listen(serverConfig.port, () => {
-      logger.info(chalk.white(`server running @ http://localhost:${serverConfig.port}`));
+      logger.info(`server running @ http://localhost:${serverConfig.port}`);
       autoOpenExplorer(serverConfig.port);
     });
 

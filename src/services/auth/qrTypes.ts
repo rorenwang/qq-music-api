@@ -1,3 +1,4 @@
+import { type Dictionary } from '../../util/values';
 import type { UserPlaylistOptions } from '../user/userPlaylistResponse';
 import { type AndroidDevice } from './androidDevice';
 import {
@@ -7,7 +8,6 @@ import {
 import { type DeviceContextRepository } from './deviceContextStore';
 import type { AuthHttpClient } from './httpClient';
 import { type StreamUrlProbe } from './streamCdnSelector';
-import { type Dictionary } from './values';
 
 // src/services/auth/qrTypes.ts
 // 从认证入口搬出的同一套实现；协议、状态与对外回包沿用原规则。
@@ -15,10 +15,15 @@ import { type Dictionary } from './values';
 /**
  * Login channels. `qq` is the mobile QQ QR (MQTT over WSS, `tmeLoginType: 6`) and stays the
  * default so the public contract is unchanged for callers that do not ask for a channel; `wechat`
- * is the WeChat QR. These two are the whole product surface, and `SUPPORTED_LOGIN_CHANNELS` is the
- * authority on it.
+ * is the WeChat QR. `qqmusic` is the QQ Music app QR: the same QR and MQTT flow as `qq`, but the
+ * exchange follows the account type the app reports, so an app signed in with a WeChat account can
+ * log in too. `SUPPORTED_LOGIN_CHANNELS` is the authority on the product surface.
  */
-export type QrLoginChannel = 'qq' | 'wechat';
+export type QrLoginChannel = 'qq' | 'wechat' | 'qqmusic';
+
+/** The channels whose QR is created by `CreateQRCode` and answered over MQTT. */
+export const isMqttLoginChannel = (channel: QrLoginChannel | undefined): boolean =>
+  channel === 'qq' || channel === 'qqmusic';
 
 /**
  * `mobile` is the former name of `qq`. It is still accepted at the entry points and normalized to
@@ -51,7 +56,8 @@ export interface RuntimeCapabilities {
 }
 
 export const NODE_RUNTIME_CAPABILITIES: RuntimeCapabilities = {
-  channels: ['qq', 'wechat'],
+  // `qqmusic` goes last: a client that lists channels in order keeps showing the existing two first.
+  channels: ['qq', 'wechat', 'qqmusic'],
   sessionMode: 'stored',
 };
 
@@ -189,6 +195,8 @@ export interface QrSessionRuntime {
   pollErrors: number;
   /** The in-flight credential exchange, so a pull channel can await it before answering. */
   finalizing?: Promise<void>;
+  /** 这次 check 必须回答的时间点；自己换凭证的通道用它给换凭证设时限。 */
+  deadlineAt?: number;
 }
 
 /** Same contract as `AuthSessionRepository`, for the pre-login half of the state. */
@@ -225,6 +233,15 @@ export interface QrChannelDriver {
   /** Push drivers only: starts the event source once the record is final. */
   start?(session: QrSessionRecord, context: QrDriverContext): QrEventListener;
   advance(session: QrSessionRecord, budgetMs: number, signal?: AbortSignal): Promise<QrEvent[]>;
+  /**
+   * 自己换凭证的通道才有：`authorized` 事件之后由服务调用，`signal` 是这次 check 剩下的时间。
+   * 没有这个方法的通道照原来的规则换凭证。
+   */
+  exchange?(
+    session: QrSessionRecord,
+    payload: unknown,
+    signal?: AbortSignal,
+  ): Promise<QqCredential>;
   close(session: QrSessionRecord): void;
 }
 
@@ -275,14 +292,33 @@ export interface SessionResolver {
   readonly mode: 'stored' | 'sealed';
   issue(session: Omit<AuthSession, 'token'>): Promise<string>;
   resolve(token: string | undefined): Promise<AuthSession | null>;
+  lookup?(token: string | undefined): Promise<AuthSession | null>;
+  awaitExistingRefresh?(token: string): Promise<AuthSession | null>;
   revoke(token: string): Promise<void>;
   cleanup?(): void;
   useRepository?(repository: AuthSessionRepository): void;
+  /**
+   * Sealed only: renew a nearly expired credential and hand out a new token. `null` means the token
+   * does not resolve at all. Stored has no use for it — its silent refresh keeps the same token.
+   */
+  rotate?(
+    token: string,
+    refresh: (session: AuthSession) => Promise<QqCredential>,
+  ): Promise<SessionRotation | null>;
+}
+
+/** What `POST /login/refresh` answers: the token to keep using, and whether it changed. */
+export interface SessionRotation {
+  token: string;
+  expiresAt: number;
+  rotated: boolean;
 }
 
 export interface QrLoginDependencies {
   /** 全局停用具体播放提示；不改变播放、授权或重试。默认启用。 */
   playbackHintsEnabled?: boolean;
+  /** 拿不到链接时换办法再试（见 playbackFallback）。默认关；目前也没有登记的候选。 */
+  playbackFallbackEnabled?: boolean;
   http?: AuthHttpClient;
   streamUrlProbe?: StreamUrlProbe;
   /** Builds the per-QR-session client used by the web login channels. */
@@ -302,8 +338,9 @@ export interface QrLoginDependencies {
   capabilities?: RuntimeCapabilities;
   /**
    * How long one `/login/qr/check` may observe a pull channel before answering. The Node default
-   * stays inside the client's existing 2 s poll cadence; a serverless runtime raises it so a
-   * single invocation can absorb a long poll.
+   * (15 s, `QQ_WECHAT_POLL_BUDGET_MS`) lets a slow link finish its handshake and still read the
+   * scan; a state change answers at once, so only idle checks get longer. A serverless runtime sets
+   * its own budget so a single invocation can absorb a long poll.
    */
   checkBudgetMs?: number;
   now?: () => number;
@@ -323,6 +360,18 @@ export interface QrCheckResult extends QrFailureDetails {
 }
 
 export interface QrLoginService {
+  getEncryptedMusicPlay(
+    auth: AuthSession,
+    songmid: string,
+    quality: import('../../protocol/playbackFiles').EncryptedPlaybackQuality,
+  ): Promise<Dictionary>;
+  lookupSession(token?: string): Promise<AuthSession | null>;
+  getEncryptedMusicPlayWithinBudget(
+    token: string,
+    songmid: string,
+    quality: import('../../protocol/playbackFiles').EncryptedPlaybackQuality,
+    signal?: AbortSignal,
+  ): Promise<Dictionary | null>;
   getCapabilities(): RuntimeCapabilities;
   createSession(channel?: QrLoginChannel | LegacyQrLoginChannel): Promise<string>;
   createQr(key: string): Promise<string>;
@@ -360,6 +409,8 @@ export interface QrLoginService {
   ): Promise<Dictionary | null>;
   /** 新路由用：解析会话并交给共用实现建自己的上游客户端。解不开、过期都返回 `null`。 */
   resolveSession(token?: string): Promise<AuthSession | null>;
+  /** The explicit renewal behind `POST /login/refresh`; `null` when the token is not logged in. */
+  refreshSession(token?: string): Promise<SessionRotation | null>;
   configureAuthSessionRepository(repository: AuthSessionRepository): void;
   logout(token?: string): Promise<void>;
 }

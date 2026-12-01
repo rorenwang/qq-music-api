@@ -1,7 +1,14 @@
+import { ANDROID_CLIENT } from '../../protocol/clientProfiles';
+import {
+  type Dictionary,
+  dictionaryOf,
+  numberOf,
+  parseDictionary,
+  stringOf,
+} from '../../util/values';
 import { randomDigits } from './androidDevice';
 import { Buffer } from './bytes';
 import { type QrEvent, type QrEventListener } from './qrTypes';
-import { type Dictionary, dictionaryOf, numberOf, parseDictionary, stringOf } from './values';
 
 // src/services/auth/mqtt.ts
 // 从认证入口搬出的同一套实现；协议、状态与对外回包沿用原规则。
@@ -115,7 +122,7 @@ export const buildConnectPacket = (clientId: string, qrcodeId: string): Buffer =
   const keepAlive = Buffer.allocUnsafe(2);
   keepAlive.writeUInt16BE(45);
   const properties = encodeProperties('pass', [
-    ['tmeAppID', 'qqmusic'],
+    ['tmeAppID', ANDROID_CLIENT.appId],
     ['business', 'management'],
     ['hashTag', qrcodeId],
     ['clientTag', 'management.user'],

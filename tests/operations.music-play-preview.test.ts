@@ -115,8 +115,43 @@ describe.each(CATALOG_RUNTIMES)('/getMusicPlay 试听（%s）', (runtime) => {
         url: `https://stream.invalid/RS02${MEDIA_A}.mp3?vkey=fixture`,
         error: false,
         preview: true,
+        // 3.3.7：认出 RS02 文件名就交实际音质和格式；详情宣告的试听长度（e_30s）一起交，片段位置不交。
+        source: {
+          kind: 'preview',
+          protocol: 'preview-rs02',
+          cdn: 'response-sip',
+          quality: 'preview',
+          codec: 'mp3',
+          trial: { durationMs: 60000 },
+        },
       },
       'fixture-b': PREVIEW_MISSING,
+    });
+    expect(legs.host).toEqual(legs.operation);
+  });
+
+  it('3.3.8：详情的 b_30s 不是 0 时，试听长度是 e_30s − b_30s，起止不交，两个宿主一样', async () => {
+    upstream.state.songDetails = {
+      'fixture-a': {
+        mid: 'fixture-detail',
+        file: { size_try: 960887, media_mid: MEDIA_A, b_30s: 69000, e_30s: 129000 },
+      },
+    };
+    upstream.state.data = {
+      sip: ['https://stream.invalid/'],
+      midurlinfo: [granted('fixture-a', MEDIA_A)],
+    };
+
+    const legs = await play('fixture-a?preview=1');
+
+    expect(legs.operation.status).toBe(200);
+    expect(playUrlOf(legs.operation.body)['fixture-a'].source).toEqual({
+      kind: 'preview',
+      protocol: 'preview-rs02',
+      cdn: 'response-sip',
+      quality: 'preview',
+      codec: 'mp3',
+      trial: { durationMs: 60000 },
     });
     expect(legs.host).toEqual(legs.operation);
   });
@@ -194,6 +229,7 @@ describe.each(CATALOG_RUNTIMES)('/getMusicPlay 试听（%s）', (runtime) => {
     expect(playUrlOf(legs.operation.body)['fixture-a']).toEqual({
       ...PREVIEW_UNAVAILABLE,
       restriction: { ...PREVIEW_UNAVAILABLE.restriction, codes: { result: 104003 } },
+      source: { kind: 'preview', protocol: 'preview-rs02', cdn: 'none' },
     });
   });
 
@@ -229,7 +265,13 @@ describe.each(CATALOG_RUNTIMES)('/getMusicPlay 试听（%s）', (runtime) => {
     expect(detailLookupsOf(legs.operation.calls)).toEqual([]);
     expect(legs.operation.body).toEqual({
       data: {
-        playUrl: { 'fixture-a': { url: 'https://stream.invalid/fixture.mp3', error: false } },
+        playUrl: {
+          'fixture-a': {
+            url: 'https://stream.invalid/fixture.mp3',
+            error: false,
+            source: { kind: 'full', protocol: 'android-vkey', cdn: 'response-sip' },
+          },
+        },
       },
     });
   });

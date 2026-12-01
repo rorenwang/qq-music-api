@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { createDefaultDeviceContextRepository } from './deviceContext';
 import createAuthHttpClient from './httpClient';
+import { playbackFallbackEnabledOf } from './playbackFallback';
 import {
   type AuthSessionRepository,
   createMqttListen,
@@ -8,6 +9,7 @@ import {
   type QrLoginService,
   type WebSocketConstructor,
 } from './qrLogin';
+import { wechatPollBudgetMsOf } from './wechatLogin';
 
 /**
  * The Node runtime wrapper: `qrLogin.ts` is runtime-neutral, and this file is the only place that
@@ -34,10 +36,12 @@ export const createNodeQrLoginService = (): QrLoginService =>
   createQrLoginService({
     http: createAuthHttpClient(),
     playbackHintsEnabled: !['0', 'false'].includes(process.env.QQ_PLAYBACK_HINTS_ENABLED ?? ''),
+    playbackFallbackEnabled: playbackFallbackEnabledOf(process.env.QQ_PLAYBACK_FALLBACK_ENABLED),
     createSessionHttp: createAuthHttpClient,
     deviceRepository: createDefaultDeviceContextRepository(),
     listen: createMqttListen(WebSocketRuntime),
     randomBytes: crypto.randomBytes,
+    checkBudgetMs: wechatPollBudgetMsOf(process.env.QQ_WECHAT_POLL_BUDGET_MS),
   });
 
 export const qrLoginService = createNodeQrLoginService();

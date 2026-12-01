@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AxiosRequestConfig, AxiosResponse } from 'axios';
+import { createAxiosLegacyTransport } from '../src/node/request';
 import {
   clearLegacyHttpTransport,
   getLegacyHttpTransport,
@@ -9,12 +9,12 @@ import {
 } from '../src/services/httpTransport';
 import u_common from '../src/services/u_common';
 import y_common from '../src/services/y_common';
-import { createAxiosLegacyTransport } from '../src/util/request';
+import type { HttpClientResponse, HttpRequestConfig } from '../src/transport/httpClientTypes';
 
 interface RecordedCall {
   url: string;
   method: string;
-  options?: AxiosRequestConfig;
+  options?: HttpRequestConfig;
   target?: string;
 }
 
@@ -40,11 +40,11 @@ const createRecordingTransport = (): { transport: LegacyHttpTransport; calls: Re
       request: async <T>(
         url: string,
         method: string,
-        options?: AxiosRequestConfig,
+        options?: HttpRequestConfig,
         target?: string,
-      ): Promise<AxiosResponse<T>> => {
+      ): Promise<HttpClientResponse<T>> => {
         calls.push({ url, method, options, target });
-        return { data: {} as T, status: 200 } as AxiosResponse<T>;
+        return { data: {} as T, status: 200 } as HttpClientResponse<T>;
       },
     },
   };
@@ -128,26 +128,11 @@ describe('legacy transport axios and prototype isolation', () => {
       sharedAxios.defaults.headers.post['Content-Type'] = 'application/host-test';
       const pristine = JSON.stringify(sharedAxios.defaults);
 
-      const { createAxiosLegacyTransport: create } = await import('../src/util/request');
+      const { createAxiosLegacyTransport: create } = await import('../src/node/request');
       const { setLegacyHttpTransport: register } = await import('../src/services/httpTransport');
       register(create());
 
       expect(JSON.stringify(sharedAxios.defaults)).toEqual(pristine);
-    });
-  });
-
-  it('should not load the colors side effect through the legacy request module', async () => {
-    await jest.isolateModulesAsync(async () => {
-      let colorsLoaded = false;
-      jest.doMock('colors', () => {
-        colorsLoaded = true;
-        return { setTheme: () => undefined };
-      });
-
-      await import('../src/util/request');
-
-      // `colors` patches `String.prototype`; only the Koa entry point may pull it in.
-      expect(colorsLoaded).toBe(false);
     });
   });
 

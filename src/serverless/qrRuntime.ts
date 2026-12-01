@@ -2,6 +2,7 @@ import type { AndroidDevice } from '../services/auth/androidDevice';
 import type { DeviceContextRepository } from '../services/auth/deviceContext';
 import { createMemoryDeviceContextRepository } from '../services/auth/deviceContextStore';
 import type { AuthHttpClient } from '../services/auth/httpClient';
+import { createPtloginQrDriver } from '../services/auth/qrDrivers';
 import {
   createRelayQqQrDriver,
   type QrChannelDriver,
@@ -10,56 +11,67 @@ import {
   type QrSessionRepository,
   type RuntimeCapabilities,
 } from '../services/auth/qrLogin';
+import { isMqttLoginChannel } from '../services/auth/qrTypes';
 import { deriveAndroidDevice } from './derivedDevice';
 import type { ServerlessEnv, ServerlessOptions } from './index';
-import { AUTH_COOKIE_NAME } from './response';
 import type { SealedQrDeviceStateV1 } from './sealedQrState';
-export const CHECK_BUDGET_MS = 20_000;
-export const tokenFromCookieString = (cookie: string): string | undefined => {
-  for (const entry of cookie.split(';')) {
-    const separator = entry.indexOf('=');
-    if (separator <= 0) continue;
-    if (entry.slice(0, separator).trim() === AUTH_COOKIE_NAME)
-      return entry.slice(separator + 1).trim() || undefined;
-  }
-  return undefined;
-};
-
-/** Header > query > cookie, the same order the Koa controller applies (§5.3 #2). */
+// 一次 /login/qr/check 最多做多久；Folia 等登录请求 20 秒，这里留出余量。
+export const CHECK_BUDGET_MS = 15_000;
 export const secretsOf = (env: ServerlessEnv) => ({
   current: env.QQ_SESSION_SECRET ?? '',
   previous: env.QQ_SESSION_SECRET_PREVIOUS,
 });
 
+/** 没有 relay 时手机 QQ 走纯 HTTP 扫码；默认开，`QQ_PTLOGIN_HTTP_ENABLED` 设 `0` 或 `false` 才关。 */
+export const ptloginEnabled = (env: ServerlessEnv): boolean =>
+  !['0', 'false'].includes((env.QQ_PTLOGIN_HTTP_ENABLED ?? '').trim().toLowerCase());
+
+/** 这个部署的 `qq` 通道是不是纯 HTTP 扫码（有 relay 时照旧走 MQTT）。 */
+export const usesPtlogin = (options: ServerlessOptions, env: ServerlessEnv): boolean =>
+  !options.qqRelay && ptloginEnabled(env);
+
 /**
  * 🔴 The single place this runtime decides what it can serve. Three call sites used to hard-code
  * `['wechat']` independently; deriving all of them from the injected relay is what makes "no relay
- * means no `qq`" impossible to get half-right.
+ * means no `qq`" impossible to get half-right. 没有 relay 时 `qq` 改走纯 HTTP 扫码；`qqmusic`
+ * 只有 MQTT 这一套，所以还是要 relay。
  */
-export const capabilitiesFor = (options: ServerlessOptions): RuntimeCapabilities => ({
-  channels: options.qqRelay ? (['qq', 'wechat'] as const) : (['wechat'] as const),
+export const capabilitiesFor = (
+  options: ServerlessOptions,
+  env: ServerlessEnv = {},
+): RuntimeCapabilities => ({
+  channels: options.qqRelay
+    ? (['qq', 'wechat', 'qqmusic'] as const)
+    : usesPtlogin(options, env)
+      ? (['qq', 'wechat'] as const)
+      : (['wechat'] as const),
   sessionMode: 'sealed',
 });
 
-/** The `qq` driver exists only when a relay does; `wechat` keeps the service's own default. */
+/**
+ * The MQTT drivers (`qq`, and `qqmusic` on the same flow) exist only when a relay does; `wechat`
+ * keeps the service's own default.
+ */
 export const driversFor = (
   options: ServerlessOptions,
   http: AuthHttpClient,
   deviceRepository: DeviceContextRepository,
   base: AndroidDevice,
-): Partial<Record<QrLoginChannel, QrChannelDriver>> | undefined =>
-  options.qqRelay
-    ? {
-        qq: createRelayQqQrDriver({
-          http,
-          // Read through the repository rather than captured: `createSession` bootstraps QIMEI and
-          // the Android session and persists them, so the device the QR is created with has to be
-          // the post-bootstrap one, not the deterministic base this repository was seeded with.
-          device: () => deviceRepository.load() ?? base,
-          relay: options.qqRelay,
-        }),
-      }
-    : undefined;
+  env: ServerlessEnv = {},
+): Partial<Record<QrLoginChannel, QrChannelDriver>> | undefined => {
+  const relay = options.qqRelay;
+  if (!relay) return usesPtlogin(options, env) ? { qq: createPtloginQrDriver() } : undefined;
+  const relayDriver = () =>
+    createRelayQqQrDriver({
+      http,
+      // Read through the repository rather than captured: `createSession` bootstraps QIMEI and
+      // the Android session and persists them, so the device the QR is created with has to be
+      // the post-bootstrap one, not the deterministic base this repository was seeded with.
+      device: () => deviceRepository.load() ?? base,
+      relay,
+    });
+  return { qq: relayDriver(), qqmusic: relayDriver() };
+};
 
 /**
  * A `QrSessionRepository` that answers `load()` with exactly the record a sealed `unikey` was
@@ -82,7 +94,13 @@ export const replayQrSessionRepository = (records: QrSessionRecord[]): QrSession
  */
 export const replayedRecord = (
   key: string,
-  payload: { channel: QrLoginChannel; createdAt: number; expiresAt: number; identifier: string },
+  payload: {
+    channel: QrLoginChannel;
+    createdAt: number;
+    expiresAt: number;
+    identifier: string;
+    image?: string;
+  },
   state: QrSessionRecord['state'],
 ): QrSessionRecord => ({
   key,
@@ -91,7 +109,9 @@ export const replayedRecord = (
   createdAt: payload.createdAt,
   expiresAt: payload.expiresAt,
   identifier: payload.identifier,
-  ...(payload.channel === 'qq' ? { qrcodeId: payload.identifier } : {}),
+  ...(isMqttLoginChannel(payload.channel) ? { qrcodeId: payload.identifier } : {}),
+  // 纯 HTTP 扫码的图跟着 unikey 走；有了它，`/login/qr/create` 就不会再去要一张新码。
+  ...(payload.image ? { imageUrl: payload.image } : {}),
 });
 
 /**

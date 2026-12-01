@@ -47,6 +47,7 @@ jest.mock('../src/services/auth/qrLogin.node', () => ({
 
 import request from 'supertest';
 import app from '../src/app';
+import { createAxiosLegacyTransport } from '../src/node/request';
 import { handleRequest } from '../src/serverless';
 import { deriveAndroidDevice } from '../src/serverless/derivedDevice';
 import { createSealedSessionResolver } from '../src/serverless/sealedResolver';
@@ -58,7 +59,6 @@ import {
 } from '../src/services/auth/qrLogin';
 import { setLegacyHttpTransport } from '../src/services/httpTransport';
 import { logger } from '../src/util/logger';
-import { createAxiosLegacyTransport } from '../src/util/request';
 import deviceFixture from './fixtures/contracts/device-v1.json';
 import { AUTH_ISOLATION_CODES, PLAYBACK_OBSERVATIONS } from './fixtures/protocol/negativeResponses';
 import {
@@ -148,7 +148,8 @@ describe.each(['node', 'serverless'] as const)('negative HTTP baselines: %s', (r
       }
       const result = await handleRequest(
         new Request(`https://contract.invalid${path}`, { headers: { 'X-QQ-Session': token } }),
-        { QQ_SESSION_SECRET: CONTRACT_SECRET },
+        // 取链接的备援另有专门测试；这里两个宿主都只看主路径。
+        { QQ_SESSION_SECRET: CONTRACT_SECRET, QQ_PLAYBACK_FALLBACK_ENABLED: '0' },
         { qqRelay: mockUpstream.relay },
       );
       return {
@@ -186,7 +187,15 @@ describe.each(['node', 'serverless'] as const)('negative HTTP baselines: %s', (r
           entries.map((item) => [
             item.songmid,
             item.purl
-              ? { url: `https://stream.invalid/${item.purl}`, error: false }
+              ? {
+                  url: `https://stream.invalid/${item.purl}`,
+                  error: false,
+                  source: {
+                    kind: item.result === 0 ? 'full' : 'unknown',
+                    protocol: 'android-vkey',
+                    cdn: 'response-sip',
+                  },
+                }
               : {
                   url: '',
                   error: '暂无播放链接',
@@ -194,6 +203,7 @@ describe.each(['node', 'serverless'] as const)('negative HTTP baselines: %s', (r
                     key: 'url_unavailable',
                     evidence: 'observed-response',
                   }),
+                  source: { kind: 'full', protocol: 'android-vkey', cdn: 'none' },
                 },
           ]),
         ),

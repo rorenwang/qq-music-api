@@ -1,6 +1,9 @@
+import type { EncryptedPlaybackQuality } from '../../protocol/playbackFiles';
+import { QqApiError } from '../../protocol/errors';
 import { AuthCredentialRejectedError } from '../../util/authError';
 import { logger } from '../../util/logger';
 import { RequestRejectedError } from '../../util/requestError';
+import { type Dictionary, dictionaryOf, identifierOf, stringOf } from '../../util/values';
 import type { UserPlaylistOptions } from '../user/userPlaylistResponse';
 import {
   type AuthenticatedSongListDetailOptions,
@@ -20,15 +23,22 @@ import {
   withCredentialRejectionMapped,
 } from './authenticatedReads';
 import { ensureQimei, refreshAndroidSession } from './bootstrap';
-import { exchangeCredential, exchangeWechatCredential, MOBILE_LOGIN_TYPE } from './credentialWire';
+import {
+  exchangeAppCredential,
+  exchangeCredential,
+  exchangeWechatCredential,
+  MOBILE_LOGIN_TYPE,
+} from './credentialWire';
 import {
   createDeviceContextStore,
   createMemoryDeviceContextRepository,
   type DeviceContextStore,
 } from './deviceContextStore';
+import { getEncryptedPlayUrls } from './encryptedPlayback';
 import type { AuthHttpClient } from './httpClient';
 import { QqDeviceBootstrapError, QqProtocolError, QrLoginServiceError } from './musicuProtocol';
 import { getAuthenticatedPlayUrls } from './playback';
+import { withBoundedPlaybackHttp } from './playbackFallback';
 import { logQqCookies, logWechatQr } from './qrDiagnostics';
 import { createQqQrDriver, createWechatQrDriver } from './qrDrivers';
 import {
@@ -42,6 +52,7 @@ import {
   type AuthSession,
   type AuthSessionRepository,
   DEFAULT_LOGIN_CHANNEL,
+  isMqttLoginChannel,
   type LegacyQrLoginChannel,
   NODE_RUNTIME_CAPABILITIES,
   normalizeLoginChannel,
@@ -59,6 +70,7 @@ import {
   type QrSessionRuntime,
   type RuntimeCapabilities,
   type SessionResolver,
+  type SessionRotation,
 } from './qrTypes';
 import {
   createMemoryAuthSessionRepository,
@@ -71,10 +83,10 @@ import {
   unavailableListen,
 } from './sessionState';
 import { createStreamUrlProbe, StreamCdnSelector } from './streamCdnSelector';
-import { type Dictionary, dictionaryOf, stringOf } from './values';
 import {
   MAX_CONSECUTIVE_POLL_ERRORS,
   WECHAT_DEFAULT_POLL_BUDGET_MS,
+  WECHAT_LOGIN_TYPE,
   WechatQrError,
 } from './wechatLogin';
 
@@ -82,12 +94,19 @@ import {
 // 从认证入口搬出的同一套实现；协议、状态与对外回包沿用原规则。
 
 export const QR_TTL_MS = 3 * 60 * 1000;
+export const ENCRYPTED_PLAYBACK_LIMITS = { maxRequests: 16, timeoutMs: 15_000 };
 
 /** Every failure cools the next QR down by the same amount; repeated failures never double it. */
 export const QR_COOLDOWN_MS = 15 * 1000;
 
 /** The upstream explicitly said "too frequent" (login 104604 or an upstream HTTP 429). */
 export const QR_RATE_LIMITED_COOLDOWN_MS = 30 * 1000;
+
+/**
+ * 确认后的领取期：手机上最后几秒才确认时，二维码已经过了有效期，还在路上的轮询仍要拿得到 803。
+ * 领取期是二维码有效期和确认后这么久里较晚的那个。
+ */
+export const QR_CLAIM_MS = 60 * 1000;
 
 const LOGIN_RATE_LIMITED_CODE = 104604;
 
@@ -100,6 +119,7 @@ const isRateLimitedFailure = (details: QrFailureDetails): boolean =>
 export class QrLoginServiceImpl implements QrLoginService {
   private readonly http: AuthHttpClient;
   private readonly playbackHintsEnabled: boolean;
+  private readonly playbackFallbackEnabled: boolean;
   private readonly streamCdnSelector: StreamCdnSelector;
   private readonly createSessionHttp: () => AuthHttpClient;
   private readonly now: () => number;
@@ -109,6 +129,13 @@ export class QrLoginServiceImpl implements QrLoginService {
   private readonly drivers: Partial<Record<QrLoginChannel, QrChannelDriver>>;
   private readonly qrSessionStore: QrSessionStore;
   private readonly qrRuntimes = new Map<string, QrSessionRuntime>();
+  /** 换凭证时被客户端取消的扫码：换完不发会话，记一条没交出去。 */
+  private readonly withdrawals = new WeakSet<QrSessionRecord>();
+  /**
+   * 已确认的扫码什么时候确认、803 有没有交出去过。不放进 QrSessionRecord，保存格式不变；
+   * 重启后还原的已确认扫码没有这条记录，当成交出去过，免得误撤一个可能已经在用的会话。
+   */
+  private readonly claims = new Map<string, { confirmedAt: number; delivered: boolean }>();
   private readonly sessionResolver: SessionResolver;
   private readonly deviceStore: DeviceContextStore;
   private creatingSession = false;
@@ -118,6 +145,7 @@ export class QrLoginServiceImpl implements QrLoginService {
   public constructor(dependencies: QrLoginDependencies) {
     this.http = dependencies.http ?? unavailableHttpClient();
     this.playbackHintsEnabled = dependencies.playbackHintsEnabled !== false;
+    this.playbackFallbackEnabled = dependencies.playbackFallbackEnabled === true;
     this.streamCdnSelector = new StreamCdnSelector(
       dependencies.streamUrlProbe ?? createStreamUrlProbe(this.http),
       dependencies.now ?? Date.now,
@@ -142,12 +170,16 @@ export class QrLoginServiceImpl implements QrLoginService {
     this.qrSessionStore = createQrSessionStore(
       dependencies.qrSessionRepository ?? createMemoryQrSessionRepository(),
     );
-    this.drivers = {
-      qq: createQqQrDriver({
+    const mqttDriver = () =>
+      createQqQrDriver({
         http: this.http,
         device: () => this.deviceStore.get(),
         listen: dependencies.listen ?? unavailableListen,
-      }),
+      });
+    this.drivers = {
+      qq: mqttDriver(),
+      // 同一套二维码与 MQTT；差别只在换凭证时照回调给的账号类型（见 exchangeQqLogin）。
+      qqmusic: mqttDriver(),
       wechat: createWechatQrDriver({ http: (session) => this.sessionHttp(session) }),
       ...dependencies.drivers,
     };
@@ -176,13 +208,40 @@ export class QrLoginServiceImpl implements QrLoginService {
     runtime?.listener?.close();
     runtime?.driver.close(session);
     this.qrRuntimes.delete(session.key);
+    this.claims.delete(session.key);
     this.qrSessionStore.delete(session.key);
+  }
+
+  /** 换到的凭证没交到客户端手上：撤销会话，记下在哪一步丢的。不记任何凭证或账号。 */
+  private discardUndelivered(
+    session: QrSessionRecord,
+    token: string | undefined,
+    reason: 'canceled' | 'unclaimed',
+  ): void {
+    if (token)
+      void this.sessionResolver.revoke(token).catch((error) => {
+        logger.warn('qq-auth.login-undelivered-revoke-failed', {
+          loginChannel: session.channel,
+          name: error instanceof Error ? error.name : 'Error',
+        });
+      });
+    logger.warn('qq-auth.login-undelivered', { loginChannel: session.channel, reason });
   }
 
   private cleanup(): void {
     const current = this.now();
     for (const session of this.qrSessionStore.values()) {
       if (session.expiresAt > current) continue;
+      // 换凭证中的扫码手机上已经确认了，几秒内就会变成已确认或失败，到时再按领取期处理。
+      if (session.state === 'exchanging') continue;
+      if (session.state === 'confirmed') {
+        const claim = this.claims.get(session.key);
+        if (claim && current < claim.confirmedAt + QR_CLAIM_MS) continue;
+        if (claim && !claim.delivered)
+          this.discardUndelivered(session, session.authToken, 'unclaimed');
+        this.dropSession(session);
+        continue;
+      }
       // A pull channel has no background timer to raise `timeout` at expiry, so the expiry itself
       // has to keep counting as a failure. Both guards mirror when a push listener would have
       // raised it: only after a code exists to scan, and only if nothing terminal happened first.
@@ -277,20 +336,40 @@ export class QrLoginServiceImpl implements QrLoginService {
     });
   }
 
-  /** QQ App channel: the MQTT payload carries an exchange token, never the final credential. */
+  /**
+   * MQTT channels: the payload carries an exchange token, never the final credential. `qqmusic`
+   * exchanges with the account type the app reports (an app signed in with WeChat says 1 and is
+   * only accepted with 1); `qq` keeps sending mobile QQ's 6, so a WeChat-bound app scan there
+   * still fails into the existing wrong-app hint instead of logging in on the wrong channel.
+   */
   private async exchangeQqLogin(session: QrSessionRecord, payload: unknown): Promise<QqCredential> {
     session.failureStage = 'credential-payload';
-    logQqCookies(payload);
+    logQqCookies(payload, session.channel === 'qqmusic' ? 'qqmusic' : 'qq');
     const cookies = dictionaryOf(dictionaryOf(payload).cookies);
     const musicid = stringOf(dictionaryOf(cookies.qqmusic_uin).value);
     const mqttToken = stringOf(dictionaryOf(cookies.qqmusic_key).value);
     if (!musicid || !mqttToken || !session.qrcodeId)
       throw new Error('MQTT cookies missing login credential');
+    const loginType =
+      session.channel === 'qqmusic' &&
+      identifierOf(dictionaryOf(cookies.tmeLoginType).value) === String(WECHAT_LOGIN_TYPE)
+        ? WECHAT_LOGIN_TYPE
+        : MOBILE_LOGIN_TYPE;
     session.state = 'exchanging';
     const device = this.deviceStore.get();
     session.failureStage = 'credential-exchange';
     try {
-      return await exchangeCredential(this.http, device, session.qrcodeId, musicid, mqttToken);
+      // 两个通道都送 6；QQ 音乐 App 通道照官方客户端送不失真的 id，账号类型以回包为准。
+      return session.channel === 'qqmusic'
+        ? await exchangeAppCredential(
+            this.http,
+            device,
+            session.qrcodeId,
+            musicid,
+            mqttToken,
+            loginType,
+          )
+        : await exchangeCredential(this.http, device, session.qrcodeId, musicid, mqttToken);
     } catch (error) {
       // The fallback below replaces this failure on top whatever it returns, so it is kept here.
       session.primaryFailure = primaryFailureOf(error, 'credential-exchange', session.channel);
@@ -300,7 +379,7 @@ export class QrLoginServiceImpl implements QrLoginService {
         musicid,
         str_musicid: musicid,
         musickey: mqttToken,
-        loginType: MOBILE_LOGIN_TYPE,
+        loginType,
       };
       await getLoginUser(this.http, {
         token: '',
@@ -328,14 +407,48 @@ export class QrLoginServiceImpl implements QrLoginService {
     return exchangeWechatCredential(this.http, this.deviceStore.get(), code);
   }
 
+  /**
+   * 通道自己会换凭证时（手机 QQ 的纯 HTTP 扫码）走这里。时限是这次 check 剩下的时间：
+   * 调用方等一个登录请求有上限，换不完就当这次失败，让用户重新扫。
+   */
+  private async exchangeWithDriver(
+    session: QrSessionRecord,
+    exchange: NonNullable<QrChannelDriver['exchange']>,
+    payload: unknown,
+  ): Promise<QqCredential> {
+    session.state = 'exchanging';
+    session.failureStage = 'credential-exchange';
+    const deadlineAt = this.qrRuntimes.get(session.key)?.deadlineAt;
+    const remainingMs = (deadlineAt ?? this.now() + this.checkBudgetMs) - this.now();
+    const signal = AbortSignal.timeout(Math.max(1, remainingMs));
+    try {
+      return await exchange(session, payload, signal);
+    } catch (error) {
+      // 到点中止时各平台给的错误不一样（DOMException、AbortError…），统一成同一种超时，
+      // 失败原因才会稳定地是 network-timeout。
+      if (signal.aborted)
+        throw Object.assign(new Error('Credential exchange ran out of time'), {
+          name: 'TimeoutError',
+        });
+      throw error;
+    }
+  }
+
   private async finalizeLogin(session: QrSessionRecord, payload: unknown): Promise<void> {
-    let credential =
-      session.channel === 'wechat'
+    const exchange = this.qrRuntimes.get(session.key)?.driver.exchange;
+    let credential = exchange
+      ? await this.exchangeWithDriver(session, exchange, payload)
+      : session.channel === 'wechat'
         ? await this.exchangeWechatLogin(session, payload)
         : await this.exchangeQqLogin(session, payload);
     if (session.channel === 'wechat') {
       session.failureStage = 'credential-validation';
       credential = await validateWechatCredential(this.http, this.deviceStore.get(), credential);
+    }
+    // 换凭证时客户端已经取消：没人会来拿，不发会话。
+    if (this.withdrawals.has(session)) {
+      this.discardUndelivered(session, undefined, 'canceled');
+      return;
     }
     session.failureStage = 'session-issue';
     const token = await this.sessionResolver.issue({
@@ -343,12 +456,18 @@ export class QrLoginServiceImpl implements QrLoginService {
       device: this.deviceStore.get(),
       expiresAt: authSessionExpiryAt(credential, this.now()),
     });
+    // 发会话的同时被取消：刚发的这把立刻撤掉。
+    if (this.withdrawals.has(session)) {
+      this.discardUndelivered(session, token, 'canceled');
+      return;
+    }
     session.authToken = token;
     session.failureStage = undefined;
     session.failureReason = undefined;
     session.primaryFailure = undefined;
     session.fallbackAttempted = undefined;
     session.state = 'confirmed';
+    this.claims.set(session.key, { confirmedAt: this.now(), delivered: false });
     this.qrSessionStore.persist();
     this.nextQrAllowedAt = 0;
     this.lastQrFailure = undefined;
@@ -430,6 +549,7 @@ export class QrLoginServiceImpl implements QrLoginService {
     const runtime = this.runtimeFor(session);
     if (runtime.driver.mode !== 'pull' || terminalState(session.state)) return;
     let events: QrEvent[];
+    runtime.deadlineAt = this.now() + budgetMs;
     try {
       events = await runtime.driver.advance(session, budgetMs);
       runtime.pollErrors = 0;
@@ -519,6 +639,8 @@ export class QrLoginServiceImpl implements QrLoginService {
     // A confirmed session is left to expire on its own: the credential already reached authSessions
     // and a poll still in flight has to keep reading 803 rather than flip a login into "expired".
     if (session.state === 'confirmed') return;
+    // 换凭证已经在路上：记下被取消，换完就不发会话（见 finalizeLogin），不留没人拿得到的凭证。
+    if (session.state === 'exchanging') this.withdrawals.add(session);
     this.dropSession(session);
     logger.info('qq-auth.qr-session-canceled', { loginChannel: session.channel });
   }
@@ -540,7 +662,7 @@ export class QrLoginServiceImpl implements QrLoginService {
     try {
       const qr = await runtime.driver.createQr(session);
       session.identifier = qr.identifier;
-      if (session.channel === 'qq') session.qrcodeId = qr.identifier;
+      if (isMqttLoginChannel(session.channel)) session.qrcodeId = qr.identifier;
       session.imageUrl = qr.imageUrl;
       if (qr.expiresIn && qr.expiresIn > 0) {
         session.expiresAt = Math.min(session.expiresAt, this.now() + qr.expiresIn * 1000);
@@ -584,6 +706,8 @@ export class QrLoginServiceImpl implements QrLoginService {
       const session = this.sessionFor(key);
       await this.advanceSession(session, budgetMs);
       if (session.state === 'confirmed' && session.authToken) {
+        const claim = this.claims.get(session.key);
+        if (claim) claim.delivered = true;
         return this.observedCheckResult(session, {
           code: 803,
           message: 'Authorization login successful',
@@ -595,8 +719,19 @@ export class QrLoginServiceImpl implements QrLoginService {
       if (session.state === 'expired' || session.state === 'failed')
         return this.observedCheckResult(session, this.failedCheckResult(session));
       return this.observedCheckResult(session, { code: 801, message: 'Waiting for QR scan' });
-    } catch {
-      return { code: 800, message: 'QR code expired' };
+    } catch (error) {
+      // 找不到会话（过期、被取消、从没有过）照旧回过期；其他例外不能也说成过期，免得真正的原因被盖掉。
+      if (error instanceof QrLoginServiceError && error.httpStatus === 404)
+        return { code: 800, message: 'QR code expired' };
+      logger.warn('qq-auth.qr-check-failed', {
+        name: error instanceof Error ? error.name : 'Error',
+      });
+      return {
+        code: 800,
+        message: 'QR login failed',
+        failureStage: 'qr-poll',
+        failureReason: 'unexpected-error',
+      };
     }
   }
 
@@ -634,7 +769,11 @@ export class QrLoginServiceImpl implements QrLoginService {
     try {
       return await withCredentialRejectionMapped(() => getLoginProfile(this.http, auth));
     } catch (error) {
-      if (error instanceof AuthCredentialRejectedError) return null;
+      if (error instanceof AuthCredentialRejectedError) {
+        // 对外照旧回「未登录」；只记上游给的码，方便分出是不是新凭证一换到就被拒。
+        logger.warn('qq-auth.login-status-rejected', { upstreamCode: error.upstreamCode });
+        return null;
+      }
       throw error;
     }
   }
@@ -725,13 +864,66 @@ export class QrLoginServiceImpl implements QrLoginService {
             mediaId,
             options,
             this.playbackHintsEnabled,
+            { enabled: this.playbackFallbackEnabled },
           ),
         )
       : null;
   }
 
+  public getEncryptedMusicPlay(
+    auth: AuthSession,
+    songmid: string,
+    quality: EncryptedPlaybackQuality,
+  ): Promise<Dictionary> {
+    return withCredentialRejectionMapped(() =>
+      getEncryptedPlayUrls(this.http, auth, songmid, quality),
+    );
+  }
+
   public async resolveSession(token?: string): Promise<AuthSession | null> {
     return this.authFor(token);
+  }
+
+  public async lookupSession(token?: string): Promise<AuthSession | null> {
+    this.cleanup();
+    if (this.sessionResolver.lookup) return this.sessionResolver.lookup(token);
+    if (this.sessionResolver.mode === 'sealed') return this.sessionResolver.resolve(token);
+    throw new QqApiError('unexpected');
+  }
+
+  public getEncryptedMusicPlayWithinBudget(
+    token: string,
+    songmid: string,
+    quality: EncryptedPlaybackQuality,
+    signal?: AbortSignal,
+  ): Promise<Dictionary | null> {
+    return withBoundedPlaybackHttp(
+      this.http,
+      async (bounded) => {
+        const auth = this.sessionResolver.awaitExistingRefresh
+          ? await this.sessionResolver.awaitExistingRefresh(token)
+          : await this.lookupSession(token);
+        if (!auth) return null;
+        return withCredentialRejectionMapped(() =>
+          getEncryptedPlayUrls(bounded, auth, songmid, quality, true),
+        );
+      },
+      ENCRYPTED_PLAYBACK_LIMITS,
+      signal,
+    );
+  }
+
+  /**
+   * `POST /login/refresh`. Resolving already runs the stored silent refresh, which keeps the same
+   * token; a sealed resolver additionally renews inside its final window and seals a new token.
+   */
+  public async refreshSession(token?: string): Promise<SessionRotation | null> {
+    const session = await this.authFor(token);
+    if (!session || !token) return null;
+    const rotation = await this.sessionResolver.rotate?.(token, (current) =>
+      refreshLoginCredential(this.http, current.device, current.credential),
+    );
+    return rotation ?? { token, expiresAt: session.expiresAt, rotated: false };
   }
 
   /**
@@ -743,9 +935,15 @@ export class QrLoginServiceImpl implements QrLoginService {
     this.sessionResolver.useRepository?.(repository);
   }
 
+  /**
+   * 只登出这一把会话：撤销 token，收掉用它确认的那个扫码。别的扫码（等待中、换凭证中、
+   * 别人确认的）都不碰，取消扫码请用 cancelSession。
+   */
   public async logout(token?: string): Promise<void> {
-    if (token) await this.sessionResolver.revoke(token);
-    for (const session of this.qrSessionStore.values()) this.dropSession(session);
+    if (!token) return;
+    await this.sessionResolver.revoke(token);
+    for (const session of this.qrSessionStore.values())
+      if (session.authToken === token) this.dropSession(session);
   }
 }
 

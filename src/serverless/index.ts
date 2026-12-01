@@ -1,59 +1,21 @@
-import { albumSubscribe } from '../routes/operations/albumSubscribe';
-import { getAlbumInfo } from '../routes/operations/getAlbumInfo';
-import { getLyricOperation } from '../routes/operations/getLyric';
-import { getMusicPlay } from '../routes/operations/getMusicPlay';
-import { getOwnedPlaylistSongs } from '../routes/operations/getOwnedPlaylistSongs';
-import { getSingerAlbum } from '../routes/operations/getSingerAlbum';
-import { getSingerHotsong } from '../routes/operations/getSingerHotsong';
-import { getSongInfo } from '../routes/operations/getSongInfo';
-import { getSongListDetail } from '../routes/operations/getSongListDetail';
-import { getUserAlbums } from '../routes/operations/getUserAlbums';
-import { getUserLikedSongs } from '../routes/operations/getUserLikedSongs';
-import { getUserPlaylist } from '../routes/operations/getUserPlaylist';
+import { serverlessPathOf, sharedRoutes } from '../routes/manifest';
 import { loginChannels } from '../routes/operations/loginChannels';
-import { loginStatus } from '../routes/operations/loginStatus';
-import { logout } from '../routes/operations/logout';
-import {
-  playlistCreate,
-  playlistDelete,
-  playlistRename,
-} from '../routes/operations/playlistManagement';
-import { playlistTracks } from '../routes/operations/playlistTracks';
-import { qrCancel } from '../routes/operations/qrCancel';
-import { qrCheck } from '../routes/operations/qrCheck';
-import { qrCreate } from '../routes/operations/qrCreate';
-import { qrKey } from '../routes/operations/qrKey';
-import { songLike } from '../routes/operations/songLike';
-import { playlistSubscribe, subscriptionStatus } from '../routes/operations/subscriptions';
-import { userDailySongs } from '../routes/operations/userDailySongs';
-import { userDetail } from '../routes/operations/userDetail';
-import { userVip } from '../routes/operations/userVip';
+import { protectAccountWrite, refusedAccountWrite } from '../routes/operations/writeSafety';
+import { AUTH_HEADER_NAME, tokenFromCookieString } from '../routes/sessionToken';
 import { createMemoryDeviceContextRepository } from '../services/auth/deviceContextStore';
+import { playbackFallbackEnabledOf } from '../services/auth/playbackFallback';
 import {
   createQrLoginService,
   type QqQrRelay,
   type QrLoginService,
 } from '../services/auth/qrLogin';
 import { setLegacyHttpTransport } from '../services/httpTransport';
-import {
-  categoryPlaylistsResult,
-  newSongsResult,
-  playlistCategoriesResult,
-} from '../services/recommend/catalog';
-import { guessYouLikeResult } from '../services/recommend/guessYouLike';
-import type { NewRouteResult } from '../services/recommend/newRouteResult';
-import { radioListResult, radioTracksResult } from '../services/recommend/radio';
-import {
-  recommendPlaylistsLimitOf,
-  recommendPlaylistsResult,
-} from '../services/recommend/recommendPlaylists';
-import { searchResult } from '../services/search/search';
+import { createFetchAuthHttpClient } from '../transport/fetchAuthHttpClient';
+import { createFetchLegacyTransport } from '../transport/fetchLegacyTransport';
 import { deriveAndroidDevice } from './derivedDevice';
-import { createFetchAuthHttpClient } from './fetchAuthHttpClient';
-import { createFetchLegacyTransport } from './fetchLegacyTransport';
-import { operationRoute } from './operationRoute';
+import { operationRequestOf, operationRoute } from './operationRoute';
 import { CHECK_BUDGET_MS, capabilitiesFor, secretsOf } from './qrRuntime';
-import { AUTH_COOKIE_NAME, failureResponse, json } from './response';
+import { failureResponse, json } from './response';
 import { createRouter } from './router';
 import { createSealedSessionResolver } from './sealedResolver';
 
@@ -86,6 +48,9 @@ export type { QqQrRelay, QrEvent } from '../services/auth/qrLogin';
 
 export interface ServerlessEnv {
   QQ_PLAYBACK_HINTS_ENABLED?: string;
+  QQ_PLAYBACK_FALLBACK_ENABLED?: string;
+  /** 没有 relay 时手机 QQ 走纯 HTTP 扫码；设 `0` 或 `false` 关掉。 */
+  QQ_PTLOGIN_HTTP_ENABLED?: string;
   QQ_SESSION_SECRET?: string;
   QQ_SESSION_SECRET_PREVIOUS?: string;
   QQ_UNVERIFIED_WRITES_ENABLED?: string;
@@ -103,18 +68,7 @@ export interface ServerlessOptions {
   qqRelay?: QqQrRelay;
 }
 
-const AUTH_HEADER_NAME = 'x-qq-session';
 /** A single invocation may observe a pull channel this long before it has to answer. */
-
-const tokenFromCookieString = (cookie: string): string | undefined => {
-  for (const entry of cookie.split(';')) {
-    const separator = entry.indexOf('=');
-    if (separator <= 0) continue;
-    if (entry.slice(0, separator).trim() === AUTH_COOKIE_NAME)
-      return entry.slice(separator + 1).trim() || undefined;
-  }
-  return undefined;
-};
 
 /** Header > query > cookie, the same order the Koa controller applies (§5.3 #2). */
 const authTokenOf = (request: Request, url: URL): string | undefined => {
@@ -123,6 +77,13 @@ const authTokenOf = (request: Request, url: URL): string | undefined => {
   const queried = tokenFromCookieString(url.searchParams.get('cookie') ?? '');
   if (queried) return queried;
   return tokenFromCookieString(request.headers.get('cookie') ?? '');
+};
+
+const tokenSourceOf = (request: Request, url: URL): 'header' | 'query' | 'cookie' | undefined => {
+  if (request.headers.get(AUTH_HEADER_NAME)?.trim()) return 'header';
+  if (tokenFromCookieString(url.searchParams.get('cookie') ?? '')) return 'query';
+  if (tokenFromCookieString(request.headers.get('cookie') ?? '')) return 'cookie';
+  return undefined;
 };
 
 interface RouteContext {
@@ -136,6 +97,7 @@ interface RouteContext {
    */
   service: () => Promise<QrLoginService>;
   token: string | undefined;
+  tokenSource?: 'header' | 'query' | 'cookie';
   /**
    * The QR routes below build their own per-call `QrLoginService` (§ sealed QR state) instead of
    * using `service()`, because each of the three calls needs different wiring — `/key` captures
@@ -147,144 +109,40 @@ interface RouteContext {
 
 type RouteHandler = (context: RouteContext) => Promise<Response>;
 
-/** 新路由的结果已经带好状态码与 header，这里只负责写成 Response。 */
-const fromResult = (result: NewRouteResult): Response =>
-  json(result.body, result.status, result.headers);
-
-const routes: Record<string, RouteHandler> = {
-  '/login/qr/key': operationRoute(qrKey),
-  '/login/qr/create': operationRoute(qrCreate),
-  '/login/qr/check': operationRoute(qrCheck),
-  '/login/qr/cancel': operationRoute(qrCancel),
-
-  // ---- Session ----------------------------------------------------------------------------
-  '/login/status': operationRoute(loginStatus),
-
-  '/logout': operationRoute(logout),
-
-  '/user/detail': operationRoute(userDetail),
-  '/user/vip': operationRoute(userVip),
-  '/user/daily-songs': operationRoute(userDailySongs),
-  '/user/playlist/tracks': operationRoute(playlistTracks),
-  '/user/playlist/create': operationRoute(playlistCreate),
-  '/user/playlist/rename': operationRoute(playlistRename),
-  '/user/playlist/delete': operationRoute(playlistDelete),
-  '/user/playlist/subscribe': operationRoute(playlistSubscribe),
-  '/user/song/like': operationRoute(songLike),
-  '/user/album/subscribe': operationRoute(albumSubscribe),
-  '/user/subscription-status': operationRoute(subscriptionStatus),
-
-  '/user/guess-you-like': async ({ service: getService, token }) =>
-    fromResult(await guessYouLikeResult(await (await getService()).resolveSession(token))),
-
-  // 有会话就带凭证，没有就匿名。没设密钥时解不开任何会话，也不建服务，直接匿名读。
-  '/recommend/playlists': async ({ url, env, service: getService, token }) => {
-    const session =
-      env.QQ_SESSION_SECRET && token ? await (await getService()).resolveSession(token) : null;
-    return fromResult(
-      await recommendPlaylistsResult(
-        session,
-        recommendPlaylistsLimitOf(url.searchParams.get('limit')),
+// 路由表由 manifest 生成。/login/channels 在入口最前面单独处理（不注册旧曲库传输、不接异常），
+// 不进这张表。
+const routes: Record<string, RouteHandler> = Object.fromEntries(
+  sharedRoutes
+    .filter((route) => route.name !== 'loginChannels')
+    .map((route) => [
+      serverlessPathOf(route),
+      operationRoute(
+        route.accountWrite ? protectAccountWrite(route.handler) : route.handler,
+        route.strictRequest,
       ),
-    );
-  },
+    ]),
+);
 
-  // 公开内容，一律匿名读；没设密钥也能用。
-  '/recommend/categories': async () => fromResult(await playlistCategoriesResult()),
+const PRIVATE_ROUTES = new Set(
+  sharedRoutes.filter((route) => route.strictRequest && route.needsSecret).map(serverlessPathOf),
+);
+const ACCOUNT_WRITE_ROUTES = new Set(
+  sharedRoutes.filter((route) => route.accountWrite).map(serverlessPathOf),
+);
 
-  '/recommend/category-playlists': async ({ url }) =>
-    fromResult(
-      await categoryPlaylistsResult({
-        id: url.searchParams.get('id') ?? undefined,
-        page: url.searchParams.get('page') ?? undefined,
-        limit: url.searchParams.get('limit') ?? undefined,
-      }),
-    ),
-
-  '/recommend/new-songs': async ({ url }) =>
-    fromResult(await newSongsResult(url.searchParams.get('area') ?? undefined)),
-
-  // 有会话就带凭证，没有就匿名搜。没设密钥时解不开任何会话，也不建服务，直接匿名搜。
-  '/search': async ({ url, env, service: getService, token }) => {
-    const query = {
-      keyword: url.searchParams.get('keyword') ?? undefined,
-      type: url.searchParams.get('type') ?? undefined,
-      page: url.searchParams.get('page') ?? undefined,
-      limit: url.searchParams.get('limit') ?? undefined,
-    };
-    const session =
-      env.QQ_SESSION_SECRET && token ? await (await getService()).resolveSession(token) : null;
-    return fromResult(await searchResult(query, session));
-  },
-
-  '/radio/list': async ({ service: getService, token }) =>
-    fromResult(await radioListResult(await (await getService()).resolveSession(token))),
-
-  '/radio/tracks': async ({ url, service: getService, token }) =>
-    fromResult(
-      await radioTracksResult(
-        await (await getService()).resolveSession(token),
-        url.searchParams.get('id'),
-      ),
-    ),
-
-  '/user/playlist': operationRoute(getUserPlaylist),
-
-  '/user/albums': operationRoute(getUserAlbums),
-
-  '/user/liked-songs': operationRoute(getUserLikedSongs),
-
-  // A playlist the user owns, read with their credential. It must stay in this section: the
-  // anonymous `/getSongListDetail` below answers an empty shell for a 不公开 playlist.
-  '/user/playlist-detail': operationRoute(getOwnedPlaylistSongs),
-
-  '/getMusicPlay/:songmid?': operationRoute(getMusicPlay),
-  // ---- Catalog (no credential) ------------------------------------------------------------
-  // Anonymous by default, so it stays usable without a secret. Only when the anonymous CGI cannot
-  // read the playlist at all (`code: 10`, QQ's own algorithmic playlists) does a session get used,
-  // and only on a deployment that can open one; any failure there keeps the anonymous answer.
-  '/getSongListDetail/:disstid': operationRoute(getSongListDetail),
-  '/getSongInfo/:songmid/:songid?': operationRoute(getSongInfo),
-  '/getLyric': operationRoute(getLyricOperation),
-
-  '/getAlbumInfo': operationRoute(getAlbumInfo),
-
-  '/getSingerAlbum': operationRoute(getSingerAlbum),
-
-  '/getSingerHotsong': operationRoute(getSingerHotsong),
-};
+const STRICT_GET_ROUTES = new Set(
+  sharedRoutes
+    .filter((route) => route.strictRequest && route.method === 'GET')
+    .map((route) => serverlessPathOf(route)),
+);
 
 const NO_SECRET =
   'QQ_SESSION_SECRET is not set, so this deployment cannot hold a session. Catalog routes still work.';
 
 /** The routes that need a session secret to mean anything. Catalog routes work without one. */
-const LOGIN_ROUTES = new Set([
-  '/login/qr/key',
-  '/login/qr/create',
-  '/login/qr/check',
-  '/login/qr/cancel',
-  '/login/status',
-  '/logout',
-  '/user/detail',
-  '/user/vip',
-  '/user/playlist/tracks',
-  '/user/playlist/create',
-  '/user/playlist/rename',
-  '/user/playlist/delete',
-  '/user/playlist/subscribe',
-  '/user/song/like',
-  '/user/album/subscribe',
-  '/user/subscription-status',
-  '/user/playlist',
-  '/user/albums',
-  '/user/liked-songs',
-  '/user/playlist-detail',
-  '/user/guess-you-like',
-  '/user/daily-songs',
-  '/radio/list',
-  '/radio/tracks',
-  '/getMusicPlay/:songmid?',
-]);
+const LOGIN_ROUTES = new Set(
+  sharedRoutes.filter((route) => route.needsSecret).map((route) => serverlessPathOf(route)),
+);
 
 const match = createRouter(routes);
 
@@ -300,17 +158,18 @@ const createServiceFor = async (
   return createQrLoginService({
     http: createFetchAuthHttpClient(),
     playbackHintsEnabled: !['0', 'false'].includes(env.QQ_PLAYBACK_HINTS_ENABLED ?? ''),
+    playbackFallbackEnabled: playbackFallbackEnabledOf(env.QQ_PLAYBACK_FALLBACK_ENABLED),
     createSessionHttp: () => createFetchAuthHttpClient(),
     deviceRepository: createMemoryDeviceContextRepository(
       await deriveAndroidDevice(secrets.current),
     ),
     sessionResolver: createSealedSessionResolver({ secrets }),
-    capabilities: capabilitiesFor(options),
+    capabilities: capabilitiesFor(options, env),
     checkBudgetMs: CHECK_BUDGET_MS,
   });
 };
 
-export const handleRequest = async (
+const handleRequestInner = async (
   request: Request,
   env: ServerlessEnv = {},
   options: ServerlessOptions = {},
@@ -340,6 +199,25 @@ export const handleRequest = async (
     );
   }
 
+  if (STRICT_GET_ROUTES.has(matched.route) && !['GET', 'HEAD'].includes(request.method))
+    return json({ code: 405, message: 'Method Not Allowed' }, 405, { Allow: 'GET, HEAD' });
+
+  if (ACCOUNT_WRITE_ROUTES.has(matched.route)) {
+    const refused = refusedAccountWrite(
+      operationRequestOf({
+        request,
+        url,
+        params: matched.params,
+        env,
+        options,
+        token: authTokenOf(request, url),
+        tokenSource: tokenSourceOf(request, url),
+        service: () => createServiceFor(env, options),
+      }),
+    );
+    if (refused) return json(refused.body, refused.status, refused.headers);
+  }
+
   // 🔴 Explicit, never a silent downgrade. Without a secret there is no key to seal a session
   // with, and generating one per isolate would make every login vanish on the next cold start.
   if (!configured && LOGIN_ROUTES.has(matched.route)) {
@@ -365,12 +243,25 @@ export const handleRequest = async (
       params: matched.params,
       service,
       token: authTokenOf(request, url),
+      tokenSource: tokenSourceOf(request, url),
       env,
       options,
     });
   } catch (error) {
     return failureResponse(error);
   }
+};
+
+export const handleRequest = async (
+  request: Request,
+  env: ServerlessEnv = {},
+  options: ServerlessOptions = {},
+): Promise<Response> => {
+  const matched = match(new URL(request.url).pathname);
+  const response = await handleRequestInner(request, env, options);
+  if (matched && PRIVATE_ROUTES.has(matched.route))
+    response.headers.set('Cache-Control', 'private, no-store');
+  return response;
 };
 
 export default handleRequest;

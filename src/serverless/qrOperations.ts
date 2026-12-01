@@ -2,8 +2,9 @@ import type { QrRouteService } from '../routes/operations/types';
 import type { AuthHttpClient } from '../services/auth/httpClient';
 import type { QrLoginService } from '../services/auth/qrLogin';
 import { createQrLoginService, QrLoginServiceError } from '../services/auth/qrLogin';
+import { isMqttLoginChannel, type QrLoginChannel } from '../services/auth/qrTypes';
+import { createFetchAuthHttpClient } from '../transport/fetchAuthHttpClient';
 import { deriveAndroidDevice } from './derivedDevice';
-import { createFetchAuthHttpClient } from './fetchAuthHttpClient';
 import type { ServerlessEnv, ServerlessOptions } from './index';
 import {
   CHECK_BUDGET_MS,
@@ -14,6 +15,7 @@ import {
   replayedRecord,
   replayQrSessionRepository,
   secretsOf,
+  usesPtlogin,
 } from './qrRuntime';
 import { openQrState, sealQrState } from './sealedQrState';
 import { createSealedSessionResolver } from './sealedResolver';
@@ -41,12 +43,12 @@ export const createServerlessQrOperations = ({
       deviceRepository,
       sessionResolver: createSealedSessionResolver({ secrets }),
       qrSessionRepository: qrSessions.repository,
-      capabilities: capabilitiesFor(options),
-      drivers: driversFor(options, http, deviceRepository, base),
+      capabilities: capabilitiesFor(options, env),
+      drivers: driversFor(options, http, deviceRepository, base, env),
       checkBudgetMs: CHECK_BUDGET_MS,
     });
 
-    const key = await service.createSession(channel as 'qq' | 'wechat');
+    const key = await service.createSession(channel as QrLoginChannel);
     await service.createQr(key);
     const record = qrSessions.latest().find((session) => session.key === key);
     // `createQr` either finished with an `identifier` on this exact record or threw —
@@ -73,6 +75,10 @@ export const createServerlessQrOperations = ({
           sessionSid: device.sessionSid,
           sessionVkey: device.sessionVkey,
         },
+        // 纯 HTTP 扫码的图没法再要一次，只有它把图一起封进去（见 sealedQrState.ts）。
+        ...(record.channel === 'qq' && usesPtlogin(options, env) && record.imageUrl
+          ? { image: record.imageUrl }
+          : {}),
       },
       secrets.current,
     );
@@ -95,8 +101,8 @@ export const createServerlessQrOperations = ({
       deviceRepository,
       sessionResolver: createSealedSessionResolver({ secrets }),
       qrSessionRepository: replayQrSessionRepository([replayedRecord(key, payload, 'created')]),
-      capabilities: capabilitiesFor(options),
-      drivers: driversFor(options, http, deviceRepository, base),
+      capabilities: capabilitiesFor(options, env),
+      drivers: driversFor(options, http, deviceRepository, base, env),
       checkBudgetMs: CHECK_BUDGET_MS,
     });
     return service.createQr(key);
@@ -125,8 +131,8 @@ export const createServerlessQrOperations = ({
       qrSessionRepository: replayQrSessionRepository(
         payload ? [replayedRecord(key, payload, 'waiting')] : [],
       ),
-      capabilities: capabilitiesFor(options),
-      drivers: driversFor(options, http, deviceRepository, base),
+      capabilities: capabilitiesFor(options, env),
+      drivers: driversFor(options, http, deviceRepository, base, env),
       checkBudgetMs: CHECK_BUDGET_MS,
     });
     return service.checkQr(key, CHECK_BUDGET_MS);
@@ -136,7 +142,8 @@ export const createServerlessQrOperations = ({
     if (relay) {
       const payload = await openQrState(key, secretsOf(env), Date.now()).catch(() => null);
       // Best effort by contract: an unknown, tampered or already-released key is still a success.
-      if (payload?.channel === 'qq') await relay.close(payload.identifier).catch(() => undefined);
+      if (payload && isMqttLoginChannel(payload.channel))
+        await relay.close(payload.identifier).catch(() => undefined);
     }
     // §5.3 #5: always 200. Callers cancel fire-and-forget on dialog close.
     (await getService()).cancelSession(key);

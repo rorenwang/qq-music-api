@@ -1,8 +1,5 @@
+import { ANDROID_CLIENT, ANDROID_QR_CREATE_COMM } from '../../protocol/clientProfiles';
 import { logger } from '../../util/logger';
-import { type AndroidDevice, buildQimeiRequest, QIMEI_URL } from './androidDevice';
-import { Buffer } from './bytes';
-import type { AuthHttpClient } from './httpClient';
-import { callMusicu, QqDeviceBootstrapError } from './musicuProtocol';
 import {
   type Dictionary,
   dictionaryOf,
@@ -10,7 +7,11 @@ import {
   numberOf,
   parseDictionary,
   stringOf,
-} from './values';
+} from '../../util/values';
+import { type AndroidDevice, buildQimeiRequest, QIMEI_URL } from './androidDevice';
+import { Buffer } from './bytes';
+import type { AuthHttpClient } from './httpClient';
+import { callMusicu, QqDeviceBootstrapError } from './musicuProtocol';
 
 // src/services/auth/bootstrap.ts
 // 从认证入口搬出的同一套实现；协议、状态与对外回包沿用原规则。
@@ -164,12 +165,12 @@ export const createNativeQr = async (http: AuthHttpClient, device: AndroidDevice
     'music.login.LoginServer',
     'CreateQRCode',
     {
-      tmeAppID: 'qqmusic',
-      ct: 11,
-      cv: 14090008,
+      tmeAppID: ANDROID_CLIENT.appId,
+      ct: ANDROID_CLIENT.ct,
+      cv: ANDROID_CLIENT.version,
     },
     undefined,
-    { ct: 23, cv: 0 },
+    { ...ANDROID_QR_CREATE_COMM },
   );
   const qrcodeId = stringOf(data.qrcodeID);
   const encoded = stringOf(data.qrcode).split(',').at(-1) ?? '';
