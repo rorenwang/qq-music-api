@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","buildCommand":"npm run build:js","regions":["sin1"],"rewrites":[{"destination":"/api/index","source":"/(.*)"}]}
