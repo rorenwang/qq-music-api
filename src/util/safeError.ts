@@ -105,6 +105,7 @@ export const UPSTREAM_PHASES = [
   'get-autoplay-similar',
   'get-hot-search-categories',
   'get-sound-power',
+  'report-play',
   'get-friend-rank',
   'get-singer-rank',
   'get-medals',
