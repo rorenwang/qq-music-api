@@ -85,6 +85,7 @@ import {
   getRecommendToplists,
 } from './operations/recommendCatalog';
 import { recommendFeed } from './operations/recommendFeed';
+import { reportPlay } from './operations/reportPlay';
 import { getHotSearches, getSearch, getSearchSuggestions } from './operations/searchCatalog';
 import { searchMatch } from './operations/searchMatch';
 import { searchUsers } from './operations/searchUsers';
@@ -577,6 +578,16 @@ export const routeManifest = [
     path: '/user/sound-power',
     category: 'User',
     handler: getSoundPower,
+    needsSecret: true,
+  },
+  {
+    name: 'reportPlay',
+    strictRequest: true,
+    method: 'POST',
+    path: '/user/report-play',
+    category: 'User',
+    handler: reportPlay,
+    accountWrite: true,
     needsSecret: true,
   },
   {
