@@ -370,6 +370,11 @@ export const apiExplorerOverrides: Record<string, Partial<ApiExplorerEndpoint>> 
     description:
       'Your music power level. Requires login. todayListenSeconds is the listening time of the current day in seconds.',
   },
+  reportPlay: {
+    description:
+      '上报一首歌的真实播放时长，计入 QQ 听歌时长。需要登录。请求体 { songmid, seconds }，seconds 为实际播放秒数（1–2999）；客户端如果播的是网页播放器身份拿到的链接，可再传 vkey（那条链接里的）。真账号验证前需设置 QQ_UNVERIFIED_WRITES_ENABLED=1。网关回 code 非 0 时 reported 为 false（收到了、没入账）。',
+    bodyExample: { songmid: '0016l2F430zMux', seconds: 60 },
+  },
   getFriendRank: {
     description: 'The daily listening ranking among your friends, first page only. Requires login.',
   },
