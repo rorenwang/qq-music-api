@@ -417,6 +417,7 @@ POST /login/refresh
 | `/user/recent-plays` | 云端最近播放（只读） |
 | `/user/playlist/updates` | 收藏的歌单里哪些有新歌 |
 | `/user/sound-power` | 本人的音乐力等级 |
+| `POST /user/report-play` | 上报一首歌的真实播放时长，计入听歌时长 |
 | `/user/business-card` | 当前登录账号的音乐名片 |
 | `/user/friend-rank` | 好友听歌日榜（第一页） |
 | `/user/singer-rank` | 本人的歌手榜 |
@@ -1156,7 +1157,27 @@ GET /user/sound-power
 
 没有等级资料回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 23. 好友听歌日榜
+### 23. 上报播放时长
+
+```http
+POST /user/report-play
+Content-Type: application/json
+```
+
+```json
+{
+  "songmid": "0016l2F430zMux",
+  "seconds": 60
+}
+```
+
+需要有效会话。默认回 `501 feature.unavailable`，只有可信宿主配置 `QQ_UNVERIFIED_WRITES_ENABLED=1` 才能测试，正文／查询参数不能开启，而且在检查会话前就回 `501`。能力声明 `playbackReports.reportPlayback` 目前仍为 `false`，等真实账号验证通过后再改。
+
+- `songmid` 是要上报的歌，`seconds` 是真实播放秒数（1–2999）；`vkey` 可选，客户端用网页身份解灰播出的歌要自己传 128 音质的 vkey，后端拿不到 Android 身份的 vkey 时会自己取一次。
+- 服务先读歌曲详情（songid、歌手、时长），再按官方 App 的上报协议把一条播放记录发给 QQ：成功回 `{ code: 200, reported: true, seconds }`；上游回了非 0 的 code 是“收到了、没入账”，回 `{ code: 200, reported: false, seconds, upstreamCode }`，不要按成功处理。
+- 上报只发一次，不自动重试。没有 128 音质可播文件、网关回应格式不对时回 `502`；缺少、无效或过期会话回 `401`，正文不合法回 `400`。回应带 `Cache-Control: private, no-store`。
+
+### 24. 好友听歌日榜
 
 ```text
 GET /user/friend-rank
@@ -1170,7 +1191,7 @@ GET /user/friend-rank
 
 榜上没有人时 `items` 是空数组；有条目却一条都读不出来回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码（包括回应里的 `code`）、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 24. 本人的歌手榜
+### 25. 本人的歌手榜
 
 ```text
 GET /user/singer-rank?range=year
@@ -1182,7 +1203,7 @@ GET /user/singer-rank?range=year
 
 还没有歌手时 `singers` 是空数组；没有歌手资料或有条目却一条都读不出来回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 25. 勋章馆
+### 26. 勋章馆
 
 ```text
 GET /user/medals?tab=listening
@@ -1194,7 +1215,7 @@ GET /user/medals?tab=listening
 
 分页是空的时 `modules` 是空数组；没有分页资料或有模块却一个都读不出来回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 26. 听歌报告
+### 27. 听歌报告
 
 ```text
 GET /user/listening-report?range=week
@@ -1210,7 +1231,7 @@ GET /user/listening-report?range=year&date=2025
 
 没听过歌的时段会返回空的 `chart` 和 `highlights`。`chart` 里没有数据的时段，`items` 是空数组。图表格式不对回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 27. 「我喜欢」的分类
+### 28. 「我喜欢」的分类
 
 ```text
 GET /user/liked-songs/categories
@@ -1226,7 +1247,7 @@ GET /user/liked-songs/categories
 
 「我喜欢」是空的时直接返回空的 `groups`，不再去分类。读歌或分类的回应格式不对回 `502`，任何一步失败都不会给出部分结果。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码（包括回应里的 `code`、`subcode`）和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 28. 关注、粉丝与好友
+### 29. 关注、粉丝与好友
 
 ```text
 GET /user/following/singers
@@ -1244,7 +1265,7 @@ GET /user/friends
 
 名单是空的时 `items` 是空数组；有条目却一条都读不出来回 `502`。缺少、无效或过期会话回 `401`，Serverless 未配置 `QQ_SESSION_SECRET` 时先回 `501`；上游拒绝凭证回 `401`，其他业务码、格式异常和网络失败回 `502`。回应带 `Cache-Control: private, no-store`。
 
-### 29. 批量加入或移出「我喜欢」
+### 30. 批量加入或移出「我喜欢」
 
 ```http
 POST /user/song/like/batch
@@ -1267,7 +1288,7 @@ Content-Type: application/json
 
 缺少、无效或过期会话回 `401`；核对、读状态或写入时的业务拒绝回 `502`，不会清掉会话（和 `/user/song/like` 一致）。回应带 `Cache-Control: private, no-store`。
 
-### 30. 音乐名片
+### 31. 音乐名片
 
 ```text
 GET /user/business-card
